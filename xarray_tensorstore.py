@@ -14,11 +14,12 @@
 """Utilities for loading TensorStore data into Xarray."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 import dataclasses
 import math
 import os.path
 import re
-from typing import Optional, TypeVar
+from typing import Any, Optional, TypeVar
 
 import numpy as np
 import packaging
@@ -176,6 +177,21 @@ def read(xarraydata: XarrayData, /) -> XarrayData:
 
 
 _DEFAULT_STORAGE_DRIVER = 'file'
+_INLINE_METADATA_CACHE_POOL_KEY = 'cache_pool#xarray_tensorstore_metadata'
+
+
+def _resolve_metadata_cache_pool(
+    context: tensorstore.Context,
+    metadata_cache_pool: str | Mapping[str, Any] | None,
+) -> tuple[tensorstore.Context, str | None]:
+  """Resolves `metadata_cache_pool` to a shared named pool in `context`."""
+  if isinstance(metadata_cache_pool, Mapping):
+    child_context = tensorstore.Context(
+        {_INLINE_METADATA_CACHE_POOL_KEY: dict(metadata_cache_pool)},
+        parent=context,
+    )
+    return child_context, _INLINE_METADATA_CACHE_POOL_KEY
+  return context, metadata_cache_pool
 
 
 def _zarr_spec_from_path(path: str, zarr_format: int):
@@ -224,11 +240,18 @@ def _open_tensorstore_arrays(
     zarr_format: int,
     write: bool,
     context: tensorstore.Context | None = None,
+    recheck_cached_data: tensorstore.RecheckCacheOption | None = None,
+    recheck_cached_metadata: tensorstore.RecheckCacheOption | None = None,
+    metadata_cache_pool: str | None = None,
 ) -> dict[str, tensorstore.Future]:
   """Open all arrays in a Zarr group using TensorStore."""
   specs = {
       k: _zarr_spec_from_path(os.path.join(path, k), zarr_format) for k in names
   }
+
+  if metadata_cache_pool is not None:
+    for spec in specs.values():
+      spec['metadata_cache_pool'] = metadata_cache_pool
 
   assume_metadata = False
   if packaging.version.parse(zarr.__version__).major >= 3 and group is not None:
@@ -249,6 +272,8 @@ def _open_tensorstore_arrays(
         open=True,
         context=context,
         assume_metadata=assume_metadata,
+        recheck_cached_data=recheck_cached_data,
+        recheck_cached_metadata=recheck_cached_metadata,
     )
   return array_futures
 
@@ -260,6 +285,9 @@ def open_zarr(
     mask_and_scale: bool = True,
     write: bool = False,
     consolidated: bool | None = None,
+    recheck_cached_data: tensorstore.RecheckCacheOption | None = None,
+    recheck_cached_metadata: tensorstore.RecheckCacheOption | None = None,
+    metadata_cache_pool: str | Mapping[str, Any] | None = None,
 ) -> xarray.Dataset:
   """Open an xarray.Dataset from Zarr using TensorStore.
 
@@ -292,6 +320,20 @@ def open_zarr(
     consolidated: If True, read consolidated metadata. By default, an attempt to
       use consolidated metadata is made with a fallback to non-consolidated
       metadata, like in Xarray.
+    recheck_cached_data: Time after which cached data (including Zarr v3 shard
+      indices) is assumed to be fresh, passed to `tensorstore.open`. Defaults to
+      None (TensorStore default, i.e., revalidate on every read). Use `'open'`
+      or `False` together with `metadata_cache_pool` to cache Zarr v3 shard
+      indices without caching data chunks.
+    recheck_cached_metadata: Time after which cached metadata is assumed to be
+      fresh, passed to `tensorstore.open`. Defaults to None (TensorStore
+      default, i.e., `'open'`).
+    metadata_cache_pool: Optional TensorStore `metadata_cache_pool` spec (either
+      a context resource reference such as `'cache_pool#metadata'` or a config
+      mapping such as `{'total_bytes_limit': 64 * 1024 * 1024}`). Mapping
+      configs are bound to a single shared named resource in a child context so
+      all variables share one bounded pool. Used by TensorStore for metadata and
+      Zarr v3 shard indices independently of the data `cache_pool`.
 
   Returns:
     Dataset with all data variables opened via TensorStore.
@@ -311,6 +353,9 @@ def open_zarr(
 
   if context is None:
     context = tensorstore.Context()
+  context, resolved_metadata_cache_pool = _resolve_metadata_cache_pool(
+      context, metadata_cache_pool
+  )
 
   # Open Xarray's backends.ZarrStore directly so we can get access to the
   # underlying Zarr group's consolidated metadata.
@@ -334,7 +379,15 @@ def open_zarr(
 
   zarr_format = _get_zarr_format(path)
   array_futures = _open_tensorstore_arrays(
-      path, list(ds), group, zarr_format, write=write, context=context  # pyrefly: ignore[bad-argument-type]
+      path,
+      list(ds),  # pyrefly: ignore[bad-argument-type]
+      group,
+      zarr_format,
+      write=write,
+      context=context,
+      recheck_cached_data=recheck_cached_data,
+      recheck_cached_metadata=recheck_cached_metadata,
+      metadata_cache_pool=resolved_metadata_cache_pool,
   )
   arrays = {k: v.result() for k, v in array_futures.items()}
   new_data = {k: _TensorStoreAdapter(v) for k, v in arrays.items()}
@@ -347,6 +400,9 @@ def _tensorstore_open_concatenated_zarrs(
     data_vars: list[str],
     concat_axes: list[int],
     context: tensorstore.Context,
+    recheck_cached_data: tensorstore.RecheckCacheOption | None = None,
+    recheck_cached_metadata: tensorstore.RecheckCacheOption | None = None,
+    metadata_cache_pool: str | None = None,
 ) -> dict[str, tensorstore.TensorStore]:
   """Open multiple zarrs with TensorStore.
 
@@ -355,6 +411,10 @@ def _tensorstore_open_concatenated_zarrs(
     data_vars: List of data variable names to open.
     concat_axes: List of axes along which to concatenate the data variables.
     context: TensorStore context.
+    recheck_cached_data: Optional `recheck_cached_data` option for TensorStore.
+    recheck_cached_metadata: Optional `recheck_cached_metadata` option for
+      TensorStore.
+    metadata_cache_pool: Optional `metadata_cache_pool` spec for TensorStore.
 
   Returns:
     Dictionary of data variable names to concatenated TensorStore arrays.
@@ -369,7 +429,15 @@ def _tensorstore_open_concatenated_zarrs(
     # figuring out the structure of the concatenated dataset.
     group = None
     array_futures = _open_tensorstore_arrays(
-        path, data_vars, group, zarr_format, write=False, context=context
+        path,
+        data_vars,
+        group,
+        zarr_format,
+        write=False,
+        context=context,
+        recheck_cached_data=recheck_cached_data,
+        recheck_cached_metadata=recheck_cached_metadata,
+        metadata_cache_pool=metadata_cache_pool,
     )
     arrays_list.append(array_futures)
 
@@ -388,6 +456,9 @@ def open_concatenated_zarrs(
     *,
     context: tensorstore.Context | None = None,
     mask_and_scale: bool = True,
+    recheck_cached_data: tensorstore.RecheckCacheOption | None = None,
+    recheck_cached_metadata: tensorstore.RecheckCacheOption | None = None,
+    metadata_cache_pool: str | Mapping[str, Any] | None = None,
 ) -> xarray.Dataset:
   """Open an xarray.Dataset whilst concatenating multiple Zarr using TensorStore.
 
@@ -399,12 +470,19 @@ def open_concatenated_zarrs(
     concat_dim: Dimension along which to concatenate the data variables.
     context: TensorStore context.
     mask_and_scale: Whether to mask and scale the data.
+    recheck_cached_data: Optional `recheck_cached_data` option for TensorStore.
+    recheck_cached_metadata: Optional `recheck_cached_metadata` option for
+      TensorStore.
+    metadata_cache_pool: Optional `metadata_cache_pool` spec for TensorStore.
 
   Returns:
     Concatentated Dataset with all data variables opened via TensorStore.
   """
   if context is None:
     context = tensorstore.Context()
+  context, resolved_metadata_cache_pool = _resolve_metadata_cache_pool(
+      context, metadata_cache_pool
+  )
 
   ds = xarray.open_mfdataset(
       paths,
@@ -423,7 +501,13 @@ def open_concatenated_zarrs(
   data_vars = list(ds.data_vars)
   concat_axes = [ds[v].dims.index(concat_dim) for v in data_vars]
   arrays = _tensorstore_open_concatenated_zarrs(
-      paths, data_vars, concat_axes, context
+      paths,
+      data_vars,
+      concat_axes,
+      context,
+      recheck_cached_data=recheck_cached_data,
+      recheck_cached_metadata=recheck_cached_metadata,
+      metadata_cache_pool=resolved_metadata_cache_pool,
   )
   new_data = {k: _TensorStoreAdapter(v) for k, v in arrays.items()}
 

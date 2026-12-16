@@ -330,6 +330,231 @@ class XarrayTensorstoreTest(parameterized.TestCase):
     with pytest.raises(ValueError):
       opened[1:, ...] = np.full((1, 2, 3), -1)
 
+  def _kvstore_read_count(self) -> int:
+    metrics = tensorstore.experimental_collect_matching_metrics(
+        '/tensorstore/kvstore/'
+    )
+    total = 0
+    for metric in metrics:
+      if metric['name'].endswith('/read'):
+        for entry in metric.get('values', ()):
+          total += int(entry.get('value', 0))
+    return total
+
+  def test_open_zarr_v3_sharded_shard_index_caching(self):
+    if not _USING_ZARR_PYTHON_3:
+      self.skipTest('zarr format 3 is not supported in zarr < 3.0.0')
+
+    source = xarray.Dataset(
+        {'baz': (('x', 'y'), np.arange(32, dtype=np.float32).reshape(8, 4))},
+        coords={'x': np.arange(8), 'y': np.arange(4)},
+    )
+    path = self.create_tempdir().full_path
+    source.to_zarr(
+        path,
+        zarr_format=3,
+        consolidated=True,
+        encoding={'baz': {'chunks': (2, 4), 'shards': (8, 4)}},
+    )
+
+    # Without metadata_cache_pool/recheck_cached_data, each partial read
+    # re-reads the shard index footer plus the inner chunk (2 kvstore reads).
+    default_ds = xarray_tensorstore.open_zarr(path)
+    xarray.testing.assert_identical(
+        default_ds.isel(x=slice(0, 2)).compute(), source.isel(x=slice(0, 2))
+    )
+    reads_before = self._kvstore_read_count()
+    xarray.testing.assert_identical(
+        default_ds.isel(x=slice(2, 4)).compute(), source.isel(x=slice(2, 4))
+    )
+    default_second_read_ops = self._kvstore_read_count() - reads_before
+    self.assertEqual(default_second_read_ops, 2)
+
+    # With a bounded metadata_cache_pool and recheck_cached_data='open', the
+    # shard index stays cached across reads while data chunks stay uncached.
+    context = tensorstore.Context({
+        'cache_pool#metadata': {'total_bytes_limit': 1024 * 1024},
+    })
+    cached_ds = xarray_tensorstore.open_zarr(
+        path,
+        context=context,
+        metadata_cache_pool='cache_pool#metadata',
+        recheck_cached_data='open',
+        recheck_cached_metadata='open',
+    )
+    reads_before = self._kvstore_read_count()
+    xarray.testing.assert_identical(
+        cached_ds.isel(x=slice(0, 2)).compute(), source.isel(x=slice(0, 2))
+    )
+    first_read_ops = self._kvstore_read_count() - reads_before
+    self.assertEqual(first_read_ops, 2)
+
+    reads_before = self._kvstore_read_count()
+    xarray.testing.assert_identical(
+        cached_ds.isel(x=slice(2, 4)).compute(), source.isel(x=slice(2, 4))
+    )
+    second_read_ops = self._kvstore_read_count() - reads_before
+    self.assertEqual(second_read_ops, 1)
+
+    # Re-reading the first inner chunk still performs 1 kvstore read because
+    # the default data cache_pool remains 0 bytes.
+    reads_before = self._kvstore_read_count()
+    xarray.testing.assert_identical(
+        cached_ds.isel(x=slice(0, 2)).compute(), source.isel(x=slice(0, 2))
+    )
+    reread_ops = self._kvstore_read_count() - reads_before
+    self.assertEqual(reread_ops, 1)
+
+    xarray.testing.assert_identical(cached_ds.compute(), source)
+
+  def test_open_zarr_metadata_cache_pool_inline_mapping_is_shared(self):
+    if not _USING_ZARR_PYTHON_3:
+      self.skipTest('zarr format 3 is not supported in zarr < 3.0.0')
+
+    # Each shard has 512 inner chunks -> 512 * 16 = 8192 B shard index entry.
+    source = xarray.Dataset({
+        'a': (('x', 'y'), np.arange(2048, dtype=np.float32).reshape(1024, 2)),
+        'b': (('x', 'y'), np.arange(2048, dtype=np.float32).reshape(1024, 2)),
+    })
+    path = self.create_tempdir().full_path
+    source.to_zarr(
+        path,
+        zarr_format=3,
+        consolidated=True,
+        encoding={
+            'a': {'chunks': (2, 2), 'shards': (1024, 2)},
+            'b': {'chunks': (2, 2), 'shards': (1024, 2)},
+        },
+    )
+
+    # A 12000-byte limit fits one 8192 B shard index (plus entry overhead),
+    # but not both simultaneously when the pool is shared across variables.
+    opened = xarray_tensorstore.open_zarr(
+        path,
+        metadata_cache_pool={'total_bytes_limit': 12000},
+        recheck_cached_data=False,
+        recheck_cached_metadata=False,
+    )
+    xarray.testing.assert_identical(
+        opened['a'].isel(x=slice(0, 2)).compute(),
+        source['a'].isel(x=slice(0, 2)),
+    )
+    # Second read of `a` hits the cached shard index (1 kvstore read).
+    reads_before = self._kvstore_read_count()
+    xarray.testing.assert_identical(
+        opened['a'].isel(x=slice(2, 4)).compute(),
+        source['a'].isel(x=slice(2, 4)),
+    )
+    self.assertEqual(self._kvstore_read_count() - reads_before, 1)
+
+    # Reading `b` loads its 8192 B shard index and evicts `a`'s from the shared
+    # 12000 B pool, so reading `a` again must re-read `a`'s shard index (2 ops).
+    xarray.testing.assert_identical(
+        opened['b'].isel(x=slice(0, 2)).compute(),
+        source['b'].isel(x=slice(0, 2)),
+    )
+    reads_before = self._kvstore_read_count()
+    xarray.testing.assert_identical(
+        opened['a'].isel(x=slice(4, 6)).compute(),
+        source['a'].isel(x=slice(4, 6)),
+    )
+    self.assertEqual(self._kvstore_read_count() - reads_before, 2)
+
+  def test_open_zarr_v2_with_metadata_cache_pool(self):
+    source = xarray.Dataset(
+        {'foo': (('x', 'y'), np.arange(16, dtype=np.float32).reshape(4, 4))},
+        coords={'x': np.arange(4), 'y': np.arange(4)},
+    )
+    path = self.create_tempdir().full_path
+    source.chunk({'x': 2, 'y': 4}).to_zarr(path, zarr_format=2)
+
+    context = tensorstore.Context({
+        'cache_pool#metadata': {'total_bytes_limit': 1024 * 1024},
+    })
+    opened = xarray_tensorstore.open_zarr(
+        path,
+        context=context,
+        metadata_cache_pool='cache_pool#metadata',
+        recheck_cached_data='open',
+        recheck_cached_metadata='open',
+    )
+    xarray.testing.assert_identical(opened.compute(), source)
+
+  def test_open_concatenated_zarrs_with_cache_options(self):
+    sources = [
+        xarray.Dataset({'foo': (('x',), np.arange(0, 4))}),
+        xarray.Dataset({'foo': (('x',), np.arange(4, 8))}),
+    ]
+    zarr_dir = self.create_tempdir().full_path
+    paths = [f'{zarr_dir}/{i}' for i in range(len(sources))]
+    for source, path in zip(sources, paths, strict=True):
+      source.chunk().to_zarr(path, zarr_format=2)
+
+    context = tensorstore.Context({
+        'cache_pool#metadata': {'total_bytes_limit': 1024 * 1024},
+    })
+    opened = xarray_tensorstore.open_concatenated_zarrs(
+        paths,
+        concat_dim='x',
+        context=context,
+        metadata_cache_pool='cache_pool#metadata',
+        recheck_cached_data='open',
+        recheck_cached_metadata='open',
+    )
+    expected = xarray.concat(sources, dim='x')
+    xarray.testing.assert_identical(opened.compute(), expected)
+
+  def test_open_concatenated_zarrs_v3_sharded_caching(self):
+    if not _USING_ZARR_PYTHON_3:
+      self.skipTest('zarr format 3 is not supported in zarr < 3.0.0')
+
+    sources = [
+        xarray.Dataset({
+            'foo': (
+                ('x', 'y'),
+                np.arange(0, 16, dtype=np.float32).reshape(8, 2),
+            ),
+        }),
+        xarray.Dataset({
+            'foo': (
+                ('x', 'y'),
+                np.arange(16, 32, dtype=np.float32).reshape(8, 2),
+            ),
+        }),
+    ]
+    zarr_dir = self.create_tempdir().full_path
+    paths = [f'{zarr_dir}/{i}' for i in range(len(sources))]
+    for source, path in zip(sources, paths, strict=True):
+      source.to_zarr(
+          path,
+          zarr_format=3,
+          consolidated=True,
+          encoding={'foo': {'chunks': (2, 2), 'shards': (8, 2)}},
+      )
+
+    opened = xarray_tensorstore.open_concatenated_zarrs(
+        paths,
+        concat_dim='x',
+        metadata_cache_pool={'total_bytes_limit': 1024 * 1024},
+        recheck_cached_data='open',
+    )
+    expected = xarray.concat(sources, dim='x')
+    # First read of chunk 0 in store 0 reads shard index + chunk (2 ops).
+    reads_before = self._kvstore_read_count()
+    xarray.testing.assert_identical(
+        opened.isel(x=slice(0, 2)).compute(), expected.isel(x=slice(0, 2))
+    )
+    self.assertEqual(self._kvstore_read_count() - reads_before, 2)
+
+    # Second read of another chunk in store 0 hits cached shard index (1 op).
+    reads_before = self._kvstore_read_count()
+    xarray.testing.assert_identical(
+        opened.isel(x=slice(2, 4)).compute(), expected.isel(x=slice(2, 4))
+    )
+    self.assertEqual(self._kvstore_read_count() - reads_before, 1)
+
+    xarray.testing.assert_identical(opened.compute(), expected)
+
 
 if __name__ == '__main__':
   absltest.main()
